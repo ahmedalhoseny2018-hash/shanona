@@ -1,0 +1,494 @@
+"""Telegram bot for Pizza Empire v3 (connects pizza_engine.py to Telegram)."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+
+from dotenv import load_dotenv
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+)
+
+from pizza_engine import (
+    EXTRAS,
+    HOUSES,
+    RECIPES,
+    ROLE_LIMITS,
+    UNIT_PRICE,
+    UPGRADES,
+    GameError,
+    Registry,
+    Restaurant,
+)
+
+logging.basicConfig(
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("pizza_bot")
+
+ROLE_AR = {
+    "manager": "مدير",
+    "cashier": "كاشير",
+    "chef": "شيف",
+    "packer": "مغلف",
+    "buyer": "مشتريات",
+    "driver": "سائق",
+}
+
+registry = Registry(time.time)
+restaurants: dict[int, Restaurant] = {}
+
+
+def get_restaurant(chat_id: int) -> Restaurant:
+    r = restaurants.get(chat_id)
+    if not r or r.closed:
+        raise GameError("لا يوجد مطعم مفتوح في هذه المحادثة. اكتب /new لإنشاء مطعم.")
+    return r
+
+
+def main_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🧾 الكاشير", callback_data="view:cashier"),
+            InlineKeyboardButton("👨‍🍳 المطبخ", callback_data="view:kitchen"),
+        ],
+        [
+            InlineKeyboardButton("📦 التغليف", callback_data="view:pack"),
+            InlineKeyboardButton("🛵 التوصيل", callback_data="view:deliver"),
+        ],
+        [
+            InlineKeyboardButton("🛒 المشتريات", callback_data="view:buy"),
+            InlineKeyboardButton("⚙️ الإدارة", callback_data="view:manage"),
+        ],
+        [
+            InlineKeyboardButton("📊 الحالة والمخزون", callback_data="view:status"),
+            InlineKeyboardButton("👥 الوظائف", callback_data="view:roles"),
+        ],
+    ])
+
+
+def back_row() -> list[InlineKeyboardButton]:
+    return [InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="view:home")]
+
+
+def status_text(r: Restaurant) -> str:
+    staff_lines = [
+        f"• {ROLE_AR.get(s.role, s.role)} (`{uid}`)"
+        for uid, s in r.staff.items()
+        if s.status == "active"
+    ]
+    return (
+        f"🍕 *{r.name}*\n"
+        f"⭐ التقييم: `{r.stars:.2f}` | 💰 الخزينة: `{r.treasury:.0f}`\n"
+        f"📅 اليوم: `{r.days_open + 1}` | 🔥 السلسلة: `{r.streak}`\n"
+        f"🎲 حدث اليوم: `{r.event or 'لا يوجد'}`\n"
+        f"👥 الطاقم ({len(staff_lines)}): " + (", ".join(staff_lines) if staff_lines else "لا يوجد")
+    )
+
+
+async def send_or_edit(update: Update, text: str, reply_markup: InlineKeyboardMarkup | None = None):
+    if update.callback_query:
+        try:
+            await update.callback_query.edit_message_text(
+                text, reply_markup=reply_markup, parse_mode="Markdown"
+            )
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
+    elif update.message:
+        await update.message.reply_text(
+            text, reply_markup=reply_markup, parse_mode="Markdown"
+        )
+
+
+# ------------------------------------------------------------------- Commands
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if chat_id in restaurants and not restaurants[chat_id].closed:
+        await send_or_edit(update, status_text(restaurants[chat_id]), main_keyboard())
+        return
+    await update.message.reply_text(
+        "🍕 *أهلاً بك في بوت إمبراطورية البيتزا!*\n\n"
+        "الأوامر المتاحة:\n"
+        "• `/new اسم_المطعم` — فتح مطعم جديد\n"
+        "• `/join الوظيفة` — الانضمام لوظيفة (`manager`, `cashier`, `chef`, `packer`, `buyer`, `driver`)\n"
+        "• `/menu` — عرض لوحة التحكم\n"
+        "• `/status` — عرض حالة المطعم",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    uid = update.effective_user.id
+    if chat_id in restaurants and not restaurants[chat_id].closed:
+        await update.message.reply_text("⚠️ يوجد مطعم مفتوح بالفعل! استخدم /menu للتحكم.")
+        return
+    try:
+        registry.can_create(uid)
+    except GameError as e:
+        await update.message.reply_text(f"⚠️ {e}")
+        return
+    name = " ".join(context.args).strip() or f"بيتزا {update.effective_user.first_name}"
+    r = Restaurant(name, time.time, owner_id=uid, registry=registry)
+    r.hire(uid, "manager")
+    r.roll_daily_event()
+    restaurants[chat_id] = r
+    await update.message.reply_text(
+        f"✅ تم افتتاح مطعم *{r.name}* وتعيينك مديراً!\n"
+        "اختر وظيفة أخرى (مثل كاشير) أو ابدأ من اللوحة:",
+        reply_markup=main_keyboard(),
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        r = get_restaurant(update.effective_chat.id)
+        if not context.args:
+            roles = ", ".join(ROLE_LIMITS.keys())
+            await update.message.reply_text(f"استخدم: `/join <role>`\nالوظائف: `{roles}`", parse_mode="Markdown")
+            return
+        role = context.args[0].lower()
+        r.hire(update.effective_user.id, role)
+        await update.message.reply_text(f"✅ تم تعيينك بوظيفة: *{ROLE_AR.get(role, role)}*", parse_mode="Markdown")
+    except GameError as e:
+        await update.message.reply_text(f"⚠️ {e}")
+
+
+async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        r = get_restaurant(update.effective_chat.id)
+        await send_or_edit(update, status_text(r), main_keyboard())
+    except GameError as e:
+        await update.message.reply_text(f"⚠️ {e}")
+
+
+# -------------------------------------------------------------- View Builders
+def build_cashier_view(r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
+    waiting = r.waiting_customers()
+    buttons = []
+    lines = ["🧾 *قسم الكاشير*\n"]
+    if not waiting:
+        lines.append("لا يوجد عملاء بالانتظار حالياً.")
+    else:
+        for c in waiting[:8]:
+            mood = {"calm": "😊", "tense": "😐", "angry": "😠"}[c.mood(r.clock())]
+            vip = "👑 " if c.vip else ""
+            ext = f" + {', '.join(c.wanted_extras)}" if c.wanted_extras else ""
+            lines.append(f"• #{c.id} {vip}{mood} يطلب *{c.wanted_kind}*{ext} (منزل {c.house})")
+            buttons.append([
+                InlineKeyboardButton(f"✅ تأكيد طلب #{c.id} ({c.wanted_kind})", callback_data=f"act:confirm:{c.id}")
+            ])
+    buttons.append([InlineKeyboardButton("🔔 استقبال عملاء جدد", callback_data="act:spawn")])
+    buttons.append(back_row())
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def build_kitchen_view(r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
+    now = r.clock()
+    buttons = []
+    lines = [f"👨‍🍳 *المطبخ* (الأفران: {len(r.ovens)}/{r.oven_slots} | الحافظة: {len(r.warmer)}/{r.warmer_cap})\n"]
+
+    # 1. Orders in queue without pizza
+    for o, urgent in r.queue_view()[:5]:
+        flag = "🔥 عاجل! " if urgent else ""
+        lines.append(f"• {flag}طلب #{o.id}: *{o.kind}*")
+        buttons.append([InlineKeyboardButton(f"🍕 بدء تحضير #{o.id}", callback_data=f"act:start_pizza:{o.id}")])
+
+    # 2. Pizzas currently assembling
+    assembling = [o.pizza for o in r.orders.values() if o.pizza and o.pizza.state == "assembling"]
+    for p in assembling[:5]:
+        need = RECIPES[p.kind]["steps"]
+        done = p.layers
+        lines.append(f"• تحضير #{p.order_id} ({p.kind}): `{len(done)}/{len(need)}` مكونات")
+        if len(done) < len(need):
+            nxt = need[len(done)]
+            buttons.append([
+                InlineKeyboardButton(f"➕ إضافة {nxt} (#{p.order_id})", callback_data=f"act:layer:{p.order_id}:{nxt}")
+            ])
+        else:
+            buttons.append([
+                InlineKeyboardButton(f"🔥 إدخال للفرن (#{p.order_id})", callback_data=f"act:oven:{p.order_id}")
+            ])
+
+    # 3. Pizzas in oven
+    for p in r.ovens:
+        elapsed = int(now - p.oven_in)
+        bake = RECIPES[p.kind]["bake"]
+        ready = "✅ جاهزة!" if elapsed >= bake else f"⏳ {elapsed}/{bake}ث"
+        lines.append(f"• في الفرن #{p.order_id or 'مسبق'} ({p.kind}): {ready}")
+        if p.order_id is not None:
+            buttons.append([
+                InlineKeyboardButton(f"📤 إخراج من الفرن (#{p.order_id})", callback_data=f"act:takeout:{p.order_id}")
+            ])
+
+    if len(buttons) == 0:
+        lines.append("المطبخ فارغ حالياً.")
+    buttons.append([InlineKeyboardButton("🔄 تحديث", callback_data="view:kitchen")])
+    buttons.append(back_row())
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def build_pack_view(r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
+    lines = ["📦 *قسم التغليف*\n"]
+    buttons = []
+    ready_to_pack = [
+        o for o in r.orders.values()
+        if o.status == "confirmed" and o.pizza and o.pizza.state == "baked"
+    ]
+    if not ready_to_pack:
+        lines.append("لا توجد بيتزا مخبوزة بانتظار التغليف.")
+    for o in ready_to_pack[:6]:
+        ext = f" | إضافات: {','.join(o.extras)} ({'جاهزة' if o.extras_ready else 'ناقصة'})" if o.extras else ""
+        lines.append(f"• طلب #{o.id} ({o.kind}){ext}")
+        row = []
+        if o.extras and not o.extras_ready:
+            row.append(InlineKeyboardButton(f"🍟 تجهيز إضافات #{o.id}", callback_data=f"act:extras:{o.id}"))
+        box = "large" if o.extras else "small"
+        row.append(InlineKeyboardButton(f"📦 تغليف ({box}) #{o.id}", callback_data=f"act:pack:{o.id}:{box}"))
+        buttons.append(row)
+    buttons.append(back_row())
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def build_deliver_view(r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
+    lines = ["🛵 *قسم التوصيل*\n"]
+    buttons = []
+    ready = [o for o in r.orders.values() if o.status == "ready"]
+    if not ready:
+        lines.append("لا توجد طلبات جاهزة للتوصيل.")
+    for o in ready[:6]:
+        lines.append(f"• طلب #{o.id} ({o.kind}) ⬅️ منزل `{o.house}`")
+        buttons.append([
+            InlineKeyboardButton(f"🛵 توصيل #{o.id} لمنزل {o.house}", callback_data=f"act:deliver:{o.id}:{o.house}")
+        ])
+    buttons.append(back_row())
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def build_buy_view(r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
+    lines = [f"🛒 *المشتريات* (الخزينة: `{r.treasury:.0f}`)\n"]
+    buttons = []
+    row = []
+    for item in UNIT_PRICE:
+        price = r.purchase_price(item)
+        cap = r.capacity(item)
+        lines.append(f"• `{item}`: {r.stock[item]}/{cap} (السعر: {price:.0f})")
+        row.append(InlineKeyboardButton(f"+10 {item}", callback_data=f"act:buy:{item}:10"))
+        if len(row) == 3:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append(back_row())
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def build_manage_view(r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
+    lines = [
+        f"⚙️ *الإدارة*\n"
+        f"💰 الخزينة: `{r.treasury:.0f}` | 🏦 القرض: `{r.loan_debt:.0f}`\n"
+        f"🏠 الإيجار اليومي: `{r.rent():.0f}` | 🔧 الصيانة: `{r.upkeep():.0f}`\n"
+    ]
+    buttons = [
+        [InlineKeyboardButton(f"⬆️ ترقية {u} ({UPGRADES[u]['cost']})", callback_data=f"act:upgrade:{u}")]
+        for u in UPGRADES
+    ]
+    buttons.append([InlineKeyboardButton("🏦 طلب قرض إنقاذ", callback_data="act:loan")])
+    buttons.append([InlineKeyboardButton("🌙 إنهاء اليوم وتسوية الحسابات", callback_data="act:settle")])
+    buttons.append(back_row())
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def build_roles_view(r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
+    lines = ["👥 *اختر وظيفتك في المطعم*\n"]
+    buttons = []
+    for role, limit in ROLE_LIMITS.items():
+        cnt = sum(1 for s in r.staff.values() if s.role == role and s.status == "active")
+        buttons.append([
+            InlineKeyboardButton(f"{ROLE_AR[role]} ({cnt}/{limit})", callback_data=f"act:join:{role}")
+        ])
+    buttons.append(back_row())
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+# ----------------------------------------------------------- Callback Handler
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    chat_id = update.effective_chat.id
+    uid = update.effective_user.id
+    data = query.data or ""
+
+    try:
+        r = get_restaurant(chat_id)
+        parts = data.split(":")
+        kind = parts[0]
+
+        if kind == "view":
+            view = parts[1]
+            if view == "home":
+                await send_or_edit(update, status_text(r), main_keyboard())
+            elif view == "status":
+                stock_txt = ", ".join(f"{k}:{v}" for k, v in r.stock.items())
+                await send_or_edit(update, f"{status_text(r)}\n\n📦 *المخزون:*\n`{stock_txt}`", main_keyboard())
+            elif view == "cashier":
+                txt, kb = build_cashier_view(r)
+                await send_or_edit(update, txt, kb)
+            elif view == "kitchen":
+                txt, kb = build_kitchen_view(r)
+                await send_or_edit(update, txt, kb)
+            elif view == "pack":
+                txt, kb = build_pack_view(r)
+                await send_or_edit(update, txt, kb)
+            elif view == "deliver":
+                txt, kb = build_deliver_view(r)
+                await send_or_edit(update, txt, kb)
+            elif view == "buy":
+                txt, kb = build_buy_view(r)
+                await send_or_edit(update, txt, kb)
+            elif view == "manage":
+                txt, kb = build_manage_view(r)
+                await send_or_edit(update, txt, kb)
+            elif view == "roles":
+                txt, kb = build_roles_view(r)
+                await send_or_edit(update, txt, kb)
+            return
+
+        if kind == "act":
+            act = parts[1]
+            if act == "spawn":
+                r.spawn_random_customer()
+                txt, kb = build_cashier_view(r)
+                await send_or_edit(update, txt, kb)
+            elif act == "confirm":
+                cid = int(parts[2])
+                c = r.customers[cid]
+                r.confirm_order(cid, c.wanted_kind, c.wanted_extras, by=uid)
+                txt, kb = build_cashier_view(r)
+                await send_or_edit(update, txt, kb)
+            elif act == "start_pizza":
+                oid = int(parts[2])
+                r.start_pizza(oid)
+                txt, kb = build_kitchen_view(r)
+                await send_or_edit(update, txt, kb)
+            elif act == "layer":
+                oid, ing = int(parts[2]), parts[3]
+                r.add_layer(r.orders[oid].pizza, ing)
+                txt, kb = build_kitchen_view(r)
+                await send_or_edit(update, txt, kb)
+            elif act == "oven":
+                oid = int(parts[2])
+                r.to_oven(r.orders[oid].pizza)
+                txt, kb = build_kitchen_view(r)
+                await send_or_edit(update, txt, kb)
+            elif act == "takeout":
+                oid = int(parts[2])
+                res = r.take_out(r.orders[oid].pizza, by=uid)
+                if res in ("raw", "burned"):
+                    r.trash(r.orders[oid].pizza, by=uid)
+                    await query.answer(f"❌ البيتزا ({res}) وتم رميها!", show_alert=True)
+                elif res == "baked_wrong":
+                    r.trash(r.orders[oid].pizza, by=uid)
+                    await query.answer("❌ المكونات خاطئة وتم رميها!", show_alert=True)
+                txt, kb = build_kitchen_view(r)
+                await send_or_edit(update, txt, kb)
+            elif act == "extras":
+                oid = int(parts[2])
+                r.send_extras(oid)
+                txt, kb = build_pack_view(r)
+                await send_or_edit(update, txt, kb)
+            elif act == "pack":
+                oid, box = int(parts[2]), parts[3]
+                r.pack(oid, box, by=uid)
+                txt, kb = build_pack_view(r)
+                await send_or_edit(update, txt, kb)
+            elif act == "deliver":
+                oid, house = int(parts[2]), int(parts[3])
+                pay, rating = r.deliver(oid, house, by=uid)
+                await query.answer(f"✅ تم التوصيل! +{pay} | ⭐ {rating}", show_alert=True)
+                txt, kb = build_deliver_view(r)
+                await send_or_edit(update, txt, kb)
+            elif act == "buy":
+                item, qty = parts[2], int(parts[3])
+                trip = r.start_trip(item, qty, by=uid)
+                r.finish_trip(trip)
+                txt, kb = build_buy_view(r)
+                await send_or_edit(update, txt, kb)
+            elif act == "upgrade":
+                r.buy_upgrade(uid, parts[2])
+                txt, kb = build_manage_view(r)
+                await send_or_edit(update, txt, kb)
+            elif act == "loan":
+                r.request_rescue(uid)
+                txt, kb = build_manage_view(r)
+                await send_or_edit(update, txt, kb)
+            elif act == "settle":
+                rep = r.settle_day()
+                r.roll_daily_event()
+                msg = (
+                    f"🌙 *تقرير نهاية اليوم*\n"
+                    f"الصافي: `{rep['net']:.1f}` | الضريبة: `{rep['tax']:.1f}`\n"
+                    f"الخزينة: `{rep['treasury']:.1f}` | التقييم: `{rep['stars_before']:.2f}` ⬅️ `{rep['stars_after']:.2f}`"
+                )
+                if rep["closed"]:
+                    msg += "\n\n💀 *أفلس المطعم وأُغلق!*"
+                await send_or_edit(update, msg, main_keyboard())
+            elif act == "join":
+                role = parts[2]
+                r.hire(uid, role)
+                await query.answer(f"✅ أصبحت الآن: {ROLE_AR[role]}", show_alert=True)
+                txt, kb = build_roles_view(r)
+                await send_or_edit(update, txt, kb)
+    except GameError as e:
+        await query.answer(f"⚠️ {e}", show_alert=True)
+    except KeyError:
+        await query.answer("⚠️ العنصر لم يعد متاحاً.", show_alert=True)
+
+
+# ----------------------------------------------------------- Background Tick
+async def ticker_loop():
+    while True:
+        await asyncio.sleep(60)
+        for r in list(restaurants.values()):
+            if not r.closed:
+                r.tick_minute()
+                r.sweep_customers()
+                r.sweep_warmer()
+
+
+async def post_init(app: Application):
+    app.bot_data["ticker_task"] = asyncio.create_task(ticker_loop())
+
+
+def main():
+    load_dotenv(Path(__file__).with_name(".env"))
+    token = os.getenv("BOT_TOKEN", "").strip()
+    if not token:
+        print("خطأ: لم يتم العثور على BOT_TOKEN في ملف .env", file=sys.stderr)
+        sys.exit(1)
+
+    app = Application.builder().token(token).post_init(post_init).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("new", cmd_new))
+    app.add_handler(CommandHandler("join", cmd_join))
+    app.add_handler(CommandHandler(["menu", "status"], cmd_menu))
+    app.add_handler(CallbackQueryHandler(on_callback))
+
+    logger.info("Starting Pizza Empire Telegram bot...")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
