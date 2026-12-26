@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -83,6 +84,26 @@ EVENTS_AR = {
     "inspector": "🧑‍⚕️ مفتش الصحة (هدر أقل من 5% يرفع التقييم)",
 }
 
+RECIPES_AR = {
+    "margherita": "مارغريتا",
+    "pepperoni": "بيبروني",
+    "veggie": "خضار",
+    "chicken": "دجاج",
+    "quattro": "كواترو",
+    "special": "سبيشال",
+}
+
+
+def recipe_ar(key: str) -> str:
+    return RECIPES_AR.get(key, key)
+
+
+def is_own_restaurant(r: Restaurant, uid: int) -> bool:
+    if r.owner_id == uid:
+        return True
+    s = r.staff.get(uid)
+    return bool(s and s.status == "active")
+
 
 def item_ar(key: str) -> str:
     return ITEMS_AR.get(key, key)
@@ -155,6 +176,13 @@ def main_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("📊 الحالة والمخزون", callback_data="view:status"),
             InlineKeyboardButton("👥 الوظائف", callback_data="view:roles"),
         ],
+        [
+            InlineKeyboardButton("🏆 أفضل المطاعم", callback_data="view:top"),
+            InlineKeyboardButton("🥇 ترتيب الموظفين", callback_data="view:rank"),
+        ],
+        [
+            InlineKeyboardButton("🍕 اطلب من مطعم آخر", callback_data="view:order"),
+        ],
     ])
 
 
@@ -206,6 +234,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/join الوظيفة` — الانضمام لوظيفة (`manager`, `cashier`, `chef`, `packer`, `buyer`, `driver`)\n"
         "• `/menu` — عرض لوحة التحكم\n"
         "• `/status` — عرض حالة المطعم\n"
+        "• `/top` — ترتيب أفضل المطاعم\n"
+        "• `/rank` — ترتيب الموظفين في المطعم\n"
+        "• `/order` — طلب بيتزا من مطعم لاعب آخر\n"
         "• `/cancel` — إلغاء العملية الحالية",
         parse_mode="Markdown",
     )
@@ -267,6 +298,109 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("✅ تم إلغاء عملية التوظيف.")
     else:
         await update.message.reply_text("لا توجد عملية حالية لإلغائها.")
+
+
+def build_top_restaurants_text() -> str:
+    active = [r for r in restaurants.values() if not r.closed]
+    if not active:
+        return "🏆 *ترتيب أفضل المطاعم*\n\nلا توجد مطاعم مفتوحة حالياً."
+    active.sort(key=lambda r: (r.stars, r.treasury, r.streak), reverse=True)
+    medals = ["🥇", "🥈", "🥉"]
+    lines = ["🏆 *ترتيب أفضل المطاعم*\n"]
+    for i, r in enumerate(active[:10]):
+        rank = medals[i] if i < 3 else f"{i + 1}."
+        lines.append(
+            f"{rank} *{r.name}* — ⭐ `{r.stars:.2f}` | 💰 `{r.treasury:.0f}` | 🔥 `{r.streak}`"
+        )
+    return "\n".join(lines)
+
+
+def build_staff_rank_text(r: Restaurant) -> str:
+    report = r.player_report()
+    if not report:
+        return f"🥇 *ترتيب الموظفين — {r.name}*\n\nلا توجد إحصائيات مسجلة بعد."
+    rows = []
+    for uid, st in report.items():
+        delivered = sum(v for k, v in st.items() if k.startswith("delivered_"))
+        orders = st.get("orders", 0)
+        baked = st.get("baked", 0)
+        packed = st.get("packed", 0)
+        bought = st.get("bought_value", 0)
+        waste = st.get("waste_value", 0)
+        score = orders + baked + packed + delivered
+        rows.append((score, -waste, uid, orders, baked, packed, delivered, bought, waste))
+    rows.sort(reverse=True)
+    medals = ["🥇", "🥈", "🥉"]
+    lines = [f"🥇 *ترتيب الموظفين — {r.name}*\n"]
+    for i, (score, _nw, uid, orders, baked, packed, delivered, bought, waste) in enumerate(rows[:15]):
+        rank = medals[i] if i < 3 else f"{i + 1}."
+        s = r.staff.get(uid)
+        role_txt = f" ({ROLE_AR.get(s.role, s.role)})" if s else ""
+        lines.append(
+            f"{rank} *{user_label(uid)}*{role_txt} — نقاط: `{score}`\n"
+            f"   🧾 `{orders}` | 👨‍🍳 `{baked}` | 📦 `{packed}` | 🛵 `{delivered}` | 🛒 `{bought:.0f}` | 🗑️ `{waste:.0f}`"
+        )
+    return "\n".join(lines)
+
+
+def build_order_restaurants_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    others = [
+        (cid, r) for cid, r in restaurants.items()
+        if not r.closed and not is_own_restaurant(r, uid)
+    ]
+    buttons = []
+    if not others:
+        text = (
+            "🍕 *اطلب من مطعم آخر*\n\n"
+            "لا توجد مطاعم أخرى مفتوحة للطلب حالياً.\n"
+            "(لا يمكنك الطلب من مطعمك الخاص أو مطعم تعمل فيه.)"
+        )
+    else:
+        lines = ["🍕 *اختر مطعماً للطلب منه:*\n"]
+        for cid, r in sorted(others, key=lambda x: x[1].stars, reverse=True)[:10]:
+            lines.append(f"• *{r.name}* — ⭐ `{r.stars:.2f}`")
+            buttons.append([
+                InlineKeyboardButton(f"🍕 {r.name} (⭐ {r.stars:.1f})", callback_data=f"ord:rest:{cid}")
+            ])
+        text = "\n".join(lines)
+    if any(not r.closed for r in restaurants.values()):
+        buttons.append(back_row())
+    return text, InlineKeyboardMarkup(buttons)
+
+
+def build_order_menu_view(target_chat_id: int, target_r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
+    lines = [
+        f"🍕 *قائمة {target_r.name}* (⭐ `{target_r.stars:.2f}`)\n",
+        "اختر نوع البيتزا التي تريد طلبها:",
+    ]
+    buttons = []
+    for kind in target_r.menu():
+        price = RECIPES[kind]["price"]
+        buttons.append([
+            InlineKeyboardButton(f"🍕 {recipe_ar(kind)} — {price}", callback_data=f"ord:kind:{target_chat_id}:{kind}")
+        ])
+    buttons.append([InlineKeyboardButton("🔙 رجوع للمطاعم", callback_data="view:order")])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+async def cmd_top(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    remember_user(update.effective_user)
+    await update.message.reply_text(build_top_restaurants_text(), parse_mode="Markdown")
+
+
+async def cmd_rank(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    remember_user(update.effective_user)
+    try:
+        r = get_restaurant(update.effective_chat.id)
+        await update.message.reply_text(build_staff_rank_text(r), parse_mode="Markdown")
+    except GameError as e:
+        await update.message.reply_text(f"⚠️ {e}")
+
+
+async def cmd_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    remember_user(update.effective_user)
+    txt, kb = build_order_restaurants_view(update.effective_user.id)
+    await update.message.reply_text(txt, reply_markup=kb, parse_mode="Markdown")
 
 
 # -------------------------------------------------------------- View Builders
@@ -449,15 +583,80 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data or ""
 
     try:
-        r = get_restaurant(chat_id)
         parts = data.split(":")
         kind = parts[0]
+
+        if kind == "view" and parts[1] == "top":
+            pending_hire.pop((chat_id, uid), None)
+            kb = InlineKeyboardMarkup([back_row()]) if chat_id in restaurants and not restaurants[chat_id].closed else None
+            await send_or_edit(update, build_top_restaurants_text(), kb)
+            return
+
+        if kind == "view" and parts[1] == "order":
+            pending_hire.pop((chat_id, uid), None)
+            txt, kb = build_order_restaurants_view(uid)
+            await send_or_edit(update, txt, kb)
+            return
+
+        if kind == "ord":
+            sub = parts[1]
+            target_chat_id = int(parts[2])
+            target_r = restaurants.get(target_chat_id)
+            if not target_r or target_r.closed:
+                raise GameError("هذا المطعم لم يعد متاحاً أو تم إغلاقه.")
+            if is_own_restaurant(target_r, uid):
+                raise GameError("لا يمكنك الطلب من مطعمك الخاص أو مطعم تعمل فيه!")
+            if sub == "rest":
+                txt, kb = build_order_menu_view(target_chat_id, target_r)
+                await send_or_edit(update, txt, kb)
+                return
+            if sub == "kind":
+                pizza_kind = parts[3]
+                if pizza_kind not in target_r.menu():
+                    raise GameError("هذا النوع غير متاح حالياً في قائمة هذا المطعم.")
+                with target_r.lock:
+                    target_r._cid += 1
+                    cid = target_r._cid
+                    house = random.choice(list(HOUSES))
+                    target_r.spawn_customer(
+                        cid, pizza_kind, extras=[], house=house,
+                        patience=300, external_uid=uid,
+                    )
+                buyer = user_label(uid)
+                await answer("✅ تم إرسال طلبك بنجاح!", show_alert=True)
+                await send_or_edit(
+                    update,
+                    f"✅ *تم إرسال طلبك إلى مطعم {target_r.name}!*\n\n"
+                    f"• رقم الطلب: `#{cid}`\n"
+                    f"• الصنف: *{recipe_ar(pizza_kind)}*\n"
+                    f"• المنزل: `{house}`\n\n"
+                    "انتظر الكاشير والمطبخ في المطعم لتأكيد وتحضير طلبك.",
+                    InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع للمطاعم", callback_data="view:order")]]),
+                )
+                try:
+                    await context.bot.send_message(
+                        chat_id=target_chat_id,
+                        text=(
+                            f"🔔 *طلب جديد من لاعب!*\n"
+                            f"العميل: `{buyer}` | رقم الطلب: `#{cid}`\n"
+                            f"الصنف: *{recipe_ar(pizza_kind)}* (منزل `{house}`)\n"
+                            "توجه إلى قسم الكاشير لتأكيد الطلب."
+                        ),
+                        parse_mode="Markdown",
+                    )
+                except Exception:
+                    pass
+                return
+
+        r = get_restaurant(chat_id)
 
         if kind == "view":
             pending_hire.pop((chat_id, uid), None)
             view = parts[1]
             if view == "home":
                 await send_or_edit(update, status_text(r), main_keyboard())
+            elif view == "rank":
+                await send_or_edit(update, build_staff_rank_text(r), InlineKeyboardMarkup([back_row()]))
             elif view == "status":
                 stock_txt = "\n".join(f"• {item_ar(k)}: `{v}/{r.capacity(k)}`" for k, v in r.stock.items())
                 await send_or_edit(update, f"{status_text(r)}\n\n📦 *المخزون:*\n{stock_txt}", main_keyboard())
@@ -696,6 +895,9 @@ async def post_init(app: Application):
         BotCommand("join", "الانضمام لوظيفة"),
         BotCommand("menu", "لوحة التحكم"),
         BotCommand("status", "حالة المطعم والمخزون"),
+        BotCommand("top", "ترتيب أفضل المطاعم"),
+        BotCommand("rank", "ترتيب الموظفين في المطعم"),
+        BotCommand("order", "طلب بيتزا من مطعم آخر"),
         BotCommand("cancel", "إلغاء العملية الحالية"),
     ])
     app.bot_data["ticker_task"] = asyncio.create_task(ticker_loop())
@@ -713,6 +915,9 @@ def main():
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("join", cmd_join))
     app.add_handler(CommandHandler(["menu", "status"], cmd_menu))
+    app.add_handler(CommandHandler("top", cmd_top))
+    app.add_handler(CommandHandler("rank", cmd_rank))
+    app.add_handler(CommandHandler("order", cmd_order))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
