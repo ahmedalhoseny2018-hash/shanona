@@ -143,7 +143,10 @@ _save_lock = threading.Lock()
 def _resolve_data_file() -> Path:
     env_path = os.getenv("DATA_PATH", "").strip()
     if env_path:
-        return Path(env_path)
+        p = Path(env_path)
+        if p.is_dir() or env_path.endswith(("/", "\\")) or p.suffix == "":
+            return p / "pizza_data.pkl"
+        return p
     vol = Path("/data")
     if vol.is_dir() and os.access(vol, os.W_OK):
         return vol / "pizza_data.pkl"
@@ -978,7 +981,10 @@ async def post_init(app: Application):
 
 
 def main():
+    global DATA_FILE
     load_dotenv(Path(__file__).with_name(".env"))
+    DATA_FILE = _resolve_data_file()
+    logger.info("Using data file: %s", DATA_FILE)
     token = os.getenv("BOT_TOKEN", "").strip()
     if not token:
         print("خطأ: لم يتم العثور على BOT_TOKEN في ملف .env", file=sys.stderr)
