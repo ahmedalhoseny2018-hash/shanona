@@ -154,44 +154,109 @@ def _resolve_data_file() -> Path:
 
 
 DATA_FILE = _resolve_data_file()
+DATABASE_URL = ""
+
+
+def _resolve_database_url() -> str:
+    url = os.getenv("DATABASE_URL", "").strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    return url
+
+
+def _build_payload() -> bytes:
+    payload = {
+        "bankrupt": dict(registry.bankrupt),
+        "restaurants": dict(restaurants),
+        "known_users_by_username": dict(known_users_by_username),
+        "user_labels": dict(user_labels),
+    }
+    return pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def _apply_payload(raw: bytes) -> None:
+    payload = pickle.loads(raw)
+    registry.bankrupt.clear()
+    registry.bankrupt.update(payload.get("bankrupt", {}))
+    restaurants.clear()
+    for cid, r in payload.get("restaurants", {}).items():
+        r.clock = time.time
+        r.registry = registry
+        restaurants[cid] = r
+    known_users_by_username.clear()
+    known_users_by_username.update(payload.get("known_users_by_username", {}))
+    user_labels.clear()
+    user_labels.update(payload.get("user_labels", {}))
+
+
+def _ensure_pg_table(conn) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_state (
+                id INTEGER PRIMARY KEY,
+                data BYTEA NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
 
 
 def save_state() -> None:
     try:
         with _save_lock:
-            payload = {
-                "bankrupt": dict(registry.bankrupt),
-                "restaurants": dict(restaurants),
-                "known_users_by_username": dict(known_users_by_username),
-                "user_labels": dict(user_labels),
-            }
+            raw = _build_payload()
+            if DATABASE_URL:
+                import psycopg
+                with psycopg.connect(DATABASE_URL) as conn:
+                    _ensure_pg_table(conn)
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO bot_state (id, data, updated_at)
+                            VALUES (1, %s, NOW())
+                            ON CONFLICT (id) DO UPDATE
+                            SET data = EXCLUDED.data, updated_at = NOW()
+                            """,
+                            (raw,),
+                        )
+                return
             DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
             tmp = DATA_FILE.with_suffix(DATA_FILE.suffix + ".tmp")
             with open(tmp, "wb") as f:
-                pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+                f.write(raw)
             os.replace(tmp, DATA_FILE)
     except Exception:
-        logger.exception("Failed to save state to %s", DATA_FILE)
+        logger.exception("Failed to save state")
 
 
 def load_state() -> None:
+    if DATABASE_URL:
+        try:
+            import psycopg
+            with psycopg.connect(DATABASE_URL) as conn:
+                _ensure_pg_table(conn)
+                with conn.cursor() as cur:
+                    cur.execute("SELECT data FROM bot_state WHERE id = 1")
+                    row = cur.fetchone()
+            if not row:
+                logger.info("No saved state found in PostgreSQL yet (starting fresh).")
+                return
+            _apply_payload(bytes(row[0]))
+            logger.info(
+                "Loaded %d restaurant(s) and %d user(s) from PostgreSQL.",
+                len(restaurants), len(user_labels),
+            )
+        except Exception:
+            logger.exception("Failed to load state from PostgreSQL")
+        return
+
     if not DATA_FILE.exists():
         logger.info("No saved state file found at %s (starting fresh).", DATA_FILE)
         return
     try:
         with open(DATA_FILE, "rb") as f:
-            payload = pickle.load(f)
-        registry.bankrupt.clear()
-        registry.bankrupt.update(payload.get("bankrupt", {}))
-        restaurants.clear()
-        for cid, r in payload.get("restaurants", {}).items():
-            r.clock = time.time
-            r.registry = registry
-            restaurants[cid] = r
-        known_users_by_username.clear()
-        known_users_by_username.update(payload.get("known_users_by_username", {}))
-        user_labels.clear()
-        user_labels.update(payload.get("user_labels", {}))
+            _apply_payload(f.read())
         logger.info(
             "Loaded %d restaurant(s) and %d user(s) from %s",
             len(restaurants), len(user_labels), DATA_FILE,
@@ -981,10 +1046,14 @@ async def post_init(app: Application):
 
 
 def main():
-    global DATA_FILE
+    global DATA_FILE, DATABASE_URL
     load_dotenv(Path(__file__).with_name(".env"))
+    DATABASE_URL = _resolve_database_url()
     DATA_FILE = _resolve_data_file()
-    logger.info("Using data file: %s", DATA_FILE)
+    if DATABASE_URL:
+        logger.info("Using PostgreSQL persistence via DATABASE_URL.")
+    else:
+        logger.info("Using data file: %s", DATA_FILE)
     token = os.getenv("BOT_TOKEN", "").strip()
     if not token:
         print("خطأ: لم يتم العثور على BOT_TOKEN في ملف .env", file=sys.stderr)
