@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import pickle
 import random
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -135,6 +137,65 @@ known_users_by_username: dict[str, int] = {}
 user_labels: dict[int, str] = {}
 pending_hire: dict[tuple[int, int], str] = {}
 
+_save_lock = threading.Lock()
+
+
+def _resolve_data_file() -> Path:
+    env_path = os.getenv("DATA_PATH", "").strip()
+    if env_path:
+        return Path(env_path)
+    vol = Path("/data")
+    if vol.is_dir() and os.access(vol, os.W_OK):
+        return vol / "pizza_data.pkl"
+    return Path(__file__).with_name("pizza_data.pkl")
+
+
+DATA_FILE = _resolve_data_file()
+
+
+def save_state() -> None:
+    try:
+        with _save_lock:
+            payload = {
+                "bankrupt": dict(registry.bankrupt),
+                "restaurants": dict(restaurants),
+                "known_users_by_username": dict(known_users_by_username),
+                "user_labels": dict(user_labels),
+            }
+            DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = DATA_FILE.with_suffix(DATA_FILE.suffix + ".tmp")
+            with open(tmp, "wb") as f:
+                pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, DATA_FILE)
+    except Exception:
+        logger.exception("Failed to save state to %s", DATA_FILE)
+
+
+def load_state() -> None:
+    if not DATA_FILE.exists():
+        logger.info("No saved state file found at %s (starting fresh).", DATA_FILE)
+        return
+    try:
+        with open(DATA_FILE, "rb") as f:
+            payload = pickle.load(f)
+        registry.bankrupt.clear()
+        registry.bankrupt.update(payload.get("bankrupt", {}))
+        restaurants.clear()
+        for cid, r in payload.get("restaurants", {}).items():
+            r.clock = time.time
+            r.registry = registry
+            restaurants[cid] = r
+        known_users_by_username.clear()
+        known_users_by_username.update(payload.get("known_users_by_username", {}))
+        user_labels.clear()
+        user_labels.update(payload.get("user_labels", {}))
+        logger.info(
+            "Loaded %d restaurant(s) and %d user(s) from %s",
+            len(restaurants), len(user_labels), DATA_FILE,
+        )
+    except Exception:
+        logger.exception("Failed to load state from %s", DATA_FILE)
+
 
 def remember_user(user) -> None:
     if not user:
@@ -259,6 +320,7 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
     r.hire(uid, "manager")
     r.roll_daily_event()
     restaurants[chat_id] = r
+    save_state()
     await update.message.reply_text(
         f"✅ تم افتتاح مطعم *{r.name}* وتعيينك مديراً!\n"
         "اختر وظيفة أخرى (مثل كاشير) أو ابدأ من اللوحة:",
@@ -277,6 +339,7 @@ async def cmd_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         role = context.args[0].lower()
         r.hire(update.effective_user.id, role)
+        save_state()
         await update.message.reply_text(f"✅ تم تعيينك بوظيفة: *{ROLE_AR.get(role, role)}*", parse_mode="Markdown")
     except GameError as e:
         await update.message.reply_text(f"⚠️ {e}")
@@ -537,7 +600,7 @@ def build_manage_view(r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
     buttons = []
     for u, info in UPGRADES.items():
         name_ar, benefit = UPGRADES_AR.get(u, (u, ""))
-        lvl = r.upgrades[u]
+        lvl = r.lvl[u]
         max_lvl = info["max"]
         lines.append(
             f"• *{name_ar}* (`{lvl}/{max_lvl}`) — السعر: `{info['cost']}` | صيانة: `+{info['upkeep']}/يوم`\n"
@@ -623,6 +686,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         patience=300, external_uid=uid,
                     )
                 buyer = user_label(uid)
+                save_state()
                 await answer("✅ تم إرسال طلبك بنجاح!", show_alert=True)
                 await send_or_edit(
                     update,
@@ -805,6 +869,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "لإلغاء العملية أرسل `/cancel`.",
                     kb,
                 )
+            save_state()
     except GameError as e:
         await answer(f"⚠️ {e}", show_alert=True)
     except KeyError:
@@ -866,6 +931,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         r = get_restaurant(chat_id)
         r.hire(target_id, role)
         pending_hire.pop(key, None)
+        save_state()
         txt, kb = build_roles_view(r)
         await msg.reply_text(
             f"✅ تم توظيف *{target_label}* بوظيفة *{ROLE_AR.get(role, role)}*!\n\n{txt}",
@@ -881,11 +947,19 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def ticker_loop():
     while True:
         await asyncio.sleep(60)
+        changed = False
         for r in list(restaurants.values()):
             if not r.closed:
                 r.tick_minute()
                 r.sweep_customers()
                 r.sweep_warmer()
+                changed = True
+        if changed:
+            save_state()
+
+
+async def post_stop(app: Application):
+    save_state()
 
 
 async def post_init(app: Application):
@@ -910,7 +984,8 @@ def main():
         print("خطأ: لم يتم العثور على BOT_TOKEN في ملف .env", file=sys.stderr)
         sys.exit(1)
 
-    app = Application.builder().token(token).post_init(post_init).build()
+    load_state()
+    app = Application.builder().token(token).post_init(post_init).post_stop(post_stop).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("join", cmd_join))

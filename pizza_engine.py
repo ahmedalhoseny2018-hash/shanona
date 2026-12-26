@@ -202,6 +202,17 @@ class Restaurant:
         self.lock = threading.RLock()
         self._cid = 1000
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["lock"] = None
+        state["clock"] = None
+        state["registry"] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.lock = threading.RLock()
+
     # ---------------------------------------------------------- derived values
     oven_slots = property(lambda s: OVEN_SLOTS + s.lvl["oven"])
     warmer_cap = property(lambda s: WARMER_CAP + 2 * s.lvl["warmer"])
