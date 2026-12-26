@@ -326,7 +326,14 @@ def build_roles_view(r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
 # ----------------------------------------------------------- Callback Handler
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    answered = False
+
+    async def answer(text: str | None = None, show_alert: bool = False):
+        nonlocal answered
+        if not answered:
+            answered = True
+            await query.answer(text, show_alert=show_alert)
+
     chat_id = update.effective_chat.id
     uid = update.effective_user.id
     data = query.data or ""
@@ -398,10 +405,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 res = r.take_out(r.orders[oid].pizza, by=uid)
                 if res in ("raw", "burned"):
                     r.trash(r.orders[oid].pizza, by=uid)
-                    await query.answer(f"❌ البيتزا ({res}) وتم رميها!", show_alert=True)
+                    await answer(f"❌ البيتزا ({res}) وتم رميها!", show_alert=True)
                 elif res == "baked_wrong":
                     r.trash(r.orders[oid].pizza, by=uid)
-                    await query.answer("❌ المكونات خاطئة وتم رميها!", show_alert=True)
+                    await answer("❌ المكونات خاطئة وتم رميها!", show_alert=True)
                 txt, kb = build_kitchen_view(r)
                 await send_or_edit(update, txt, kb)
             elif act == "extras":
@@ -417,7 +424,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif act == "deliver":
                 oid, house = int(parts[2]), int(parts[3])
                 pay, rating = r.deliver(oid, house, by=uid)
-                await query.answer(f"✅ تم التوصيل! +{pay} | ⭐ {rating}", show_alert=True)
+                await answer(f"✅ تم التوصيل! +{pay} | ⭐ {rating}", show_alert=True)
                 txt, kb = build_deliver_view(r)
                 await send_or_edit(update, txt, kb)
             elif act == "buy":
@@ -448,13 +455,15 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif act == "join":
                 role = parts[2]
                 r.hire(uid, role)
-                await query.answer(f"✅ أصبحت الآن: {ROLE_AR[role]}", show_alert=True)
+                await answer(f"✅ أصبحت الآن: {ROLE_AR[role]}", show_alert=True)
                 txt, kb = build_roles_view(r)
                 await send_or_edit(update, txt, kb)
     except GameError as e:
-        await query.answer(f"⚠️ {e}", show_alert=True)
+        await answer(f"⚠️ {e}", show_alert=True)
     except KeyError:
-        await query.answer("⚠️ العنصر لم يعد متاحاً.", show_alert=True)
+        await answer("⚠️ العنصر لم يعد متاحاً.", show_alert=True)
+    finally:
+        await answer()
 
 
 # ----------------------------------------------------------- Background Tick
