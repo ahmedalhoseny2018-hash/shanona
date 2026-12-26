@@ -9,13 +9,21 @@ import time
 from pathlib import Path
 
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    MessageEntity,
+    Update,
+)
 from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
 
 from pizza_engine import (
@@ -34,6 +42,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     level=logging.INFO,
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("pizza_bot")
 
 ROLE_AR = {
@@ -45,8 +54,80 @@ ROLE_AR = {
     "driver": "سائق",
 }
 
+ITEMS_AR = {
+    "dough": "عجين",
+    "sauce": "صلصة",
+    "cheese": "جبن",
+    "olives": "زيتون",
+    "pepperoni": "بيبروني",
+    "veggies": "خضار",
+    "chicken": "دجاج",
+    "fries": "بطاطس",
+    "soda": "مشروب غازي",
+    "ketchup": "كاتشب",
+    "box_s": "علبة صغيرة",
+    "box_l": "علبة كبيرة",
+}
+
+UPGRADES_AR = {
+    "oven": ("فرن إضافي", "+1 خانة فرن لكل مستوى"),
+    "warmer": ("حافظة بيتزا", "+2 سعة للحافظة لكل مستوى"),
+    "stock": ("توسعة المخزن", "+20 سعة لكل مكون لكل مستوى"),
+    "insulated": ("صناديق عازلة للحرارة", "+25% وقت قبل برودة وتلف البيتزا"),
+    "bike": ("دراجة توصيل سريعة", "توصيل أسرع (9ث بدل 12ث لكل مربع)"),
+}
+
+EVENTS_AR = {
+    "peak": "🔥 ذروة طلبات (ضعف عدد العملاء)",
+    "shortage": "📉 نقص مخزون (ارتفاع السعر ×1.5)",
+    "inspector": "🧑‍⚕️ مفتش الصحة (هدر أقل من 5% يرفع التقييم)",
+}
+
+
+def item_ar(key: str) -> str:
+    return ITEMS_AR.get(key, key)
+
+
+def event_text(r: Restaurant) -> str:
+    if not r.event:
+        return "لا يوجد"
+    label = EVENTS_AR.get(r.event, r.event)
+    if r.event == "shortage" and r.event_item:
+        return f"{label} — {item_ar(r.event_item)}"
+    return label
+
+
+def require_role(r: Restaurant, uid: int, required_role: str) -> None:
+    s = r.staff.get(uid)
+    req_name = ROLE_AR.get(required_role, required_role)
+    if not s or s.status != "active":
+        raise GameError(f"يجب أن تنضم لوظيفة «{req_name}» أولاً للقيام بهذه المهمة.")
+    if s.role == "manager":
+        raise GameError(f"المدير لا يمكنه الشراء أو تنفيذ مهام الموظفين! هذه المهمة خاصة بـ «{req_name}».")
+    if s.role != required_role:
+        cur_name = ROLE_AR.get(s.role, s.role)
+        raise GameError(f"هذه المهمة خاصة بـ «{req_name}» فقط (وظيفتك الحالية: {cur_name}).")
+
 registry = Registry(time.time)
 restaurants: dict[int, Restaurant] = {}
+known_users_by_username: dict[str, int] = {}
+user_labels: dict[int, str] = {}
+pending_hire: dict[tuple[int, int], str] = {}
+
+
+def remember_user(user) -> None:
+    if not user:
+        return
+    if getattr(user, "username", None):
+        uname = user.username.lower()
+        known_users_by_username[uname] = user.id
+        user_labels[user.id] = f"@{user.username}"
+    elif getattr(user, "full_name", None):
+        user_labels.setdefault(user.id, user.full_name)
+
+
+def user_label(uid: int) -> str:
+    return user_labels.get(uid, str(uid))
 
 
 def get_restaurant(chat_id: int) -> Restaurant:
@@ -83,7 +164,7 @@ def back_row() -> list[InlineKeyboardButton]:
 
 def status_text(r: Restaurant) -> str:
     staff_lines = [
-        f"• {ROLE_AR.get(s.role, s.role)} (`{uid}`)"
+        f"• {ROLE_AR.get(s.role, s.role)} (`{user_label(uid)}`)"
         for uid, s in r.staff.items()
         if s.status == "active"
     ]
@@ -91,7 +172,7 @@ def status_text(r: Restaurant) -> str:
         f"🍕 *{r.name}*\n"
         f"⭐ التقييم: `{r.stars:.2f}` | 💰 الخزينة: `{r.treasury:.0f}`\n"
         f"📅 اليوم: `{r.days_open + 1}` | 🔥 السلسلة: `{r.streak}`\n"
-        f"🎲 حدث اليوم: `{r.event or 'لا يوجد'}`\n"
+        f"🎲 حدث اليوم: {event_text(r)}\n"
         f"👥 الطاقم ({len(staff_lines)}): " + (", ".join(staff_lines) if staff_lines else "لا يوجد")
     )
 
@@ -113,6 +194,7 @@ async def send_or_edit(update: Update, text: str, reply_markup: InlineKeyboardMa
 
 # ------------------------------------------------------------------- Commands
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    remember_user(update.effective_user)
     chat_id = update.effective_chat.id
     if chat_id in restaurants and not restaurants[chat_id].closed:
         await send_or_edit(update, status_text(restaurants[chat_id]), main_keyboard())
@@ -123,12 +205,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/new اسم_المطعم` — فتح مطعم جديد\n"
         "• `/join الوظيفة` — الانضمام لوظيفة (`manager`, `cashier`, `chef`, `packer`, `buyer`, `driver`)\n"
         "• `/menu` — عرض لوحة التحكم\n"
-        "• `/status` — عرض حالة المطعم",
+        "• `/status` — عرض حالة المطعم\n"
+        "• `/cancel` — إلغاء العملية الحالية",
         parse_mode="Markdown",
     )
 
 
 async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    remember_user(update.effective_user)
     chat_id = update.effective_chat.id
     uid = update.effective_user.id
     if chat_id in restaurants and not restaurants[chat_id].closed:
@@ -153,6 +237,7 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    remember_user(update.effective_user)
     try:
         r = get_restaurant(update.effective_chat.id)
         if not context.args:
@@ -167,11 +252,21 @@ async def cmd_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    remember_user(update.effective_user)
     try:
         r = get_restaurant(update.effective_chat.id)
         await send_or_edit(update, status_text(r), main_keyboard())
     except GameError as e:
         await update.message.reply_text(f"⚠️ {e}")
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    remember_user(update.effective_user)
+    key = (update.effective_chat.id, update.effective_user.id)
+    if pending_hire.pop(key, None):
+        await update.message.reply_text("✅ تم إلغاء عملية التوظيف.")
+    else:
+        await update.message.reply_text("لا توجد عملية حالية لإلغائها.")
 
 
 # -------------------------------------------------------------- View Builders
@@ -215,7 +310,7 @@ def build_kitchen_view(r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
         if len(done) < len(need):
             nxt = need[len(done)]
             buttons.append([
-                InlineKeyboardButton(f"➕ إضافة {nxt} (#{p.order_id})", callback_data=f"act:layer:{p.order_id}:{nxt}")
+                InlineKeyboardButton(f"➕ إضافة {item_ar(nxt)} (#{p.order_id})", callback_data=f"act:layer:{p.order_id}:{nxt}")
             ])
         else:
             buttons.append([
@@ -250,13 +345,15 @@ def build_pack_view(r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
     if not ready_to_pack:
         lines.append("لا توجد بيتزا مخبوزة بانتظار التغليف.")
     for o in ready_to_pack[:6]:
-        ext = f" | إضافات: {','.join(o.extras)} ({'جاهزة' if o.extras_ready else 'ناقصة'})" if o.extras else ""
+        ext_names = "، ".join(item_ar(e) for e in o.extras)
+        ext = f" | إضافات: {ext_names} ({'جاهزة' if o.extras_ready else 'ناقصة'})" if o.extras else ""
         lines.append(f"• طلب #{o.id} ({o.kind}){ext}")
         row = []
         if o.extras and not o.extras_ready:
             row.append(InlineKeyboardButton(f"🍟 تجهيز إضافات #{o.id}", callback_data=f"act:extras:{o.id}"))
         box = "large" if o.extras else "small"
-        row.append(InlineKeyboardButton(f"📦 تغليف ({box}) #{o.id}", callback_data=f"act:pack:{o.id}:{box}"))
+        box_ar = "كبيرة" if box == "large" else "صغيرة"
+        row.append(InlineKeyboardButton(f"📦 تغليف ({box_ar}) #{o.id}", callback_data=f"act:pack:{o.id}:{box}"))
         buttons.append(row)
     buttons.append(back_row())
     return "\n".join(lines), InlineKeyboardMarkup(buttons)
@@ -284,9 +381,10 @@ def build_buy_view(r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
     for item in UNIT_PRICE:
         price = r.purchase_price(item)
         cap = r.capacity(item)
-        lines.append(f"• `{item}`: {r.stock[item]}/{cap} (السعر: {price:.0f})")
-        row.append(InlineKeyboardButton(f"+10 {item}", callback_data=f"act:buy:{item}:10"))
-        if len(row) == 3:
+        ar_name = item_ar(item)
+        lines.append(f"• *{ar_name}*: {r.stock[item]}/{cap} (السعر: {price:.0f})")
+        row.append(InlineKeyboardButton(f"+10 {ar_name}", callback_data=f"act:buy:{item}:10"))
+        if len(row) == 2:
             buttons.append(row)
             row = []
     if row:
@@ -299,12 +397,23 @@ def build_manage_view(r: Restaurant) -> tuple[str, InlineKeyboardMarkup]:
     lines = [
         f"⚙️ *الإدارة*\n"
         f"💰 الخزينة: `{r.treasury:.0f}` | 🏦 القرض: `{r.loan_debt:.0f}`\n"
-        f"🏠 الإيجار اليومي: `{r.rent():.0f}` | 🔧 الصيانة: `{r.upkeep():.0f}`\n"
+        f"🏠 الإيجار اليومي: `{r.rent():.0f}` | 🔧 الصيانة: `{r.upkeep():.0f}`\n",
+        "📈 *الترقيات المتاحة:*",
     ]
-    buttons = [
-        [InlineKeyboardButton(f"⬆️ ترقية {u} ({UPGRADES[u]['cost']})", callback_data=f"act:upgrade:{u}")]
-        for u in UPGRADES
-    ]
+    buttons = []
+    for u, info in UPGRADES.items():
+        name_ar, benefit = UPGRADES_AR.get(u, (u, ""))
+        lvl = r.upgrades[u]
+        max_lvl = info["max"]
+        lines.append(
+            f"• *{name_ar}* (`{lvl}/{max_lvl}`) — السعر: `{info['cost']}` | صيانة: `+{info['upkeep']}/يوم`\n"
+            f"  _{benefit}_"
+        )
+        if lvl >= max_lvl:
+            btn_text = f"✅ {name_ar} (مكتمل {lvl}/{max_lvl})"
+        else:
+            btn_text = f"⬆️ {name_ar} ({info['cost']})"
+        buttons.append([InlineKeyboardButton(btn_text, callback_data=f"act:upgrade:{u}")])
     buttons.append([InlineKeyboardButton("🏦 طلب قرض إنقاذ", callback_data="act:loan")])
     buttons.append([InlineKeyboardButton("🌙 إنهاء اليوم وتسوية الحسابات", callback_data="act:settle")])
     buttons.append(back_row())
@@ -336,6 +445,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     chat_id = update.effective_chat.id
     uid = update.effective_user.id
+    remember_user(update.effective_user)
     data = query.data or ""
 
     try:
@@ -344,12 +454,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kind = parts[0]
 
         if kind == "view":
+            pending_hire.pop((chat_id, uid), None)
             view = parts[1]
             if view == "home":
                 await send_or_edit(update, status_text(r), main_keyboard())
             elif view == "status":
-                stock_txt = ", ".join(f"{k}:{v}" for k, v in r.stock.items())
-                await send_or_edit(update, f"{status_text(r)}\n\n📦 *المخزون:*\n`{stock_txt}`", main_keyboard())
+                stock_txt = "\n".join(f"• {item_ar(k)}: `{v}/{r.capacity(k)}`" for k, v in r.stock.items())
+                await send_or_edit(update, f"{status_text(r)}\n\n📦 *المخزون:*\n{stock_txt}", main_keyboard())
             elif view == "cashier":
                 txt, kb = build_cashier_view(r)
                 await send_or_edit(update, txt, kb)
@@ -376,31 +487,37 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if kind == "act":
             act = parts[1]
             if act == "spawn":
+                require_role(r, uid, "cashier")
                 r.spawn_random_customer()
                 txt, kb = build_cashier_view(r)
                 await send_or_edit(update, txt, kb)
             elif act == "confirm":
+                require_role(r, uid, "cashier")
                 cid = int(parts[2])
                 c = r.customers[cid]
                 r.confirm_order(cid, c.wanted_kind, c.wanted_extras, by=uid)
                 txt, kb = build_cashier_view(r)
                 await send_or_edit(update, txt, kb)
             elif act == "start_pizza":
+                require_role(r, uid, "chef")
                 oid = int(parts[2])
                 r.start_pizza(oid)
                 txt, kb = build_kitchen_view(r)
                 await send_or_edit(update, txt, kb)
             elif act == "layer":
+                require_role(r, uid, "chef")
                 oid, ing = int(parts[2]), parts[3]
                 r.add_layer(r.orders[oid].pizza, ing)
                 txt, kb = build_kitchen_view(r)
                 await send_or_edit(update, txt, kb)
             elif act == "oven":
+                require_role(r, uid, "chef")
                 oid = int(parts[2])
                 r.to_oven(r.orders[oid].pizza)
                 txt, kb = build_kitchen_view(r)
                 await send_or_edit(update, txt, kb)
             elif act == "takeout":
+                require_role(r, uid, "chef")
                 oid = int(parts[2])
                 res = r.take_out(r.orders[oid].pizza, by=uid)
                 if res in ("raw", "burned"):
@@ -412,22 +529,26 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 txt, kb = build_kitchen_view(r)
                 await send_or_edit(update, txt, kb)
             elif act == "extras":
+                require_role(r, uid, "packer")
                 oid = int(parts[2])
                 r.send_extras(oid)
                 txt, kb = build_pack_view(r)
                 await send_or_edit(update, txt, kb)
             elif act == "pack":
+                require_role(r, uid, "packer")
                 oid, box = int(parts[2]), parts[3]
                 r.pack(oid, box, by=uid)
                 txt, kb = build_pack_view(r)
                 await send_or_edit(update, txt, kb)
             elif act == "deliver":
+                require_role(r, uid, "driver")
                 oid, house = int(parts[2]), int(parts[3])
                 pay, rating = r.deliver(oid, house, by=uid)
                 await answer(f"✅ تم التوصيل! +{pay} | ⭐ {rating}", show_alert=True)
                 txt, kb = build_deliver_view(r)
                 await send_or_edit(update, txt, kb)
             elif act == "buy":
+                require_role(r, uid, "buyer")
                 item, qty = parts[2], int(parts[3])
                 trip = r.start_trip(item, qty, by=uid)
                 r.finish_trip(trip)
@@ -454,16 +575,107 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await send_or_edit(update, msg, main_keyboard())
             elif act == "join":
                 role = parts[2]
+                role_name = ROLE_AR.get(role, role)
+                kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton(f"🙋 توظيف نفسي ({role_name})", callback_data=f"act:join_self:{role}")],
+                    [InlineKeyboardButton(f"👤 توظيف شخص آخر ({role_name})", callback_data=f"act:hire_prompt:{role}")],
+                    [InlineKeyboardButton("🔙 رجوع للوظائف", callback_data="view:roles")],
+                ])
+                await send_or_edit(
+                    update,
+                    f"👥 *وظيفة: {role_name}*\nاختر هل تريد توظيف نفسك أم تعيين شخص آخر:",
+                    kb,
+                )
+            elif act == "join_self":
+                role = parts[2]
                 r.hire(uid, role)
                 await answer(f"✅ أصبحت الآن: {ROLE_AR[role]}", show_alert=True)
                 txt, kb = build_roles_view(r)
                 await send_or_edit(update, txt, kb)
+            elif act == "hire_prompt":
+                role = parts[2]
+                role_name = ROLE_AR.get(role, role)
+                pending_hire[(chat_id, uid)] = role
+                kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("❌ إلغاء", callback_data="view:roles")],
+                ])
+                await send_or_edit(
+                    update,
+                    f"👤 *توظيف في وظيفة: {role_name}*\n\n"
+                    "أرسل الآن اسم المستخدم (مثال: `@username`) أو قم بالرد (Reply) على رسالة الشخص.\n"
+                    "لإلغاء العملية أرسل `/cancel`.",
+                    kb,
+                )
     except GameError as e:
         await answer(f"⚠️ {e}", show_alert=True)
     except KeyError:
         await answer("⚠️ العنصر لم يعد متاحاً.", show_alert=True)
     finally:
         await answer()
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if not msg:
+        return
+    remember_user(update.effective_user)
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        remember_user(msg.reply_to_message.from_user)
+
+    chat_id = update.effective_chat.id
+    uid = update.effective_user.id
+    key = (chat_id, uid)
+    role = pending_hire.get(key)
+    if not role:
+        return
+
+    target_id: int | None = None
+    target_label = ""
+
+    # 1. Reply to a user's message
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        u = msg.reply_to_message.from_user
+        target_id = u.id
+        target_label = user_label(u.id)
+    # 2. Direct text mention entity (works even without username)
+    elif msg.entities:
+        for ent in msg.entities:
+            if ent.type == MessageEntity.TEXT_MENTION and ent.user:
+                remember_user(ent.user)
+                target_id = ent.user.id
+                target_label = user_label(ent.user.id)
+                break
+
+    # 3. @username lookup from users the bot has seen
+    if target_id is None:
+        raw = (msg.text or "").strip().split()[0].lstrip("@").lower()
+        if raw in known_users_by_username:
+            target_id = known_users_by_username[raw]
+            target_label = user_label(target_id)
+
+    if target_id is None:
+        await msg.reply_text(
+            "⚠️ لم أتمكن من العثور على هذا المستخدم.\n"
+            "اطلب منه إرسال أي رسالة في المحادثة أو `/start` أولاً، ثم أعد إرسال `@username` — "
+            "أو قم بالرد (Reply) على إحدى رسائله.\n"
+            "للإلغاء أرسل `/cancel`.",
+            parse_mode="Markdown",
+        )
+        return
+
+    try:
+        r = get_restaurant(chat_id)
+        r.hire(target_id, role)
+        pending_hire.pop(key, None)
+        txt, kb = build_roles_view(r)
+        await msg.reply_text(
+            f"✅ تم توظيف *{target_label}* بوظيفة *{ROLE_AR.get(role, role)}*!\n\n{txt}",
+            reply_markup=kb,
+            parse_mode="Markdown",
+        )
+    except GameError as e:
+        pending_hire.pop(key, None)
+        await msg.reply_text(f"⚠️ {e}")
 
 
 # ----------------------------------------------------------- Background Tick
@@ -478,6 +690,14 @@ async def ticker_loop():
 
 
 async def post_init(app: Application):
+    await app.bot.set_my_commands([
+        BotCommand("start", "بدء البوت وعرض الأوامر"),
+        BotCommand("new", "فتح مطعم جديد"),
+        BotCommand("join", "الانضمام لوظيفة"),
+        BotCommand("menu", "لوحة التحكم"),
+        BotCommand("status", "حالة المطعم والمخزون"),
+        BotCommand("cancel", "إلغاء العملية الحالية"),
+    ])
     app.bot_data["ticker_task"] = asyncio.create_task(ticker_loop())
 
 
@@ -493,7 +713,9 @@ def main():
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("join", cmd_join))
     app.add_handler(CommandHandler(["menu", "status"], cmd_menu))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
     logger.info("Starting Pizza Empire Telegram bot...")
     app.run_polling()
